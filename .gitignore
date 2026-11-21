@@ -1,0 +1,8 @@
+node_modules/
+*.log
+*.zip
+state.json
+config.json
+proxies.txt
+.env
+.DS_Store

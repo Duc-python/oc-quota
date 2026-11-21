@@ -1,0 +1,184 @@
+# oc-quota
+
+Chạy OpenCode free tier qua một pool proxy, mỗi IP một hạn mức riêng.
+
+Một lệnh, mọi thư mục:
+
+```
+ocp                 mở TUI qua pool
+ocp "prompt"        chạy một prompt
+ocp probe 10        kiểm tra 10 proxy
+```
+
+## Vì sao cần
+
+OpenCode free tier khoá ở hai tầng:
+
+1. Máy chủ chỉ trả lời client OpenCode thật. Request thô từ Node, curl hay trình duyệt đều bị từ chối, dù cùng IP và cùng header.
+2. Hạn mức tính theo **IP egress** và reset mỗi ngày. Đổi IP là đổi xô.
+
+Vì vậy proxy phải được gắn vào **chính process OpenCode**, không phải vào một lớp fetch bên ngoài. Công cụ này chạy `opencode --standalone` với `HTTPS_PROXY`, nên mỗi proxy là một IP thật, một xô thật.
+
+## Yêu cầu
+
+- Node.js 18 trở lên
+- OpenCode đã cài (`opencode` có trong PATH, hoặc chỉ đường bằng `--opencode`)
+- Một danh sách proxy
+
+## Cài
+
+Từ thư mục này:
+
+```sh
+npm install -g .
+```
+
+Từ git:
+
+```sh
+npm install -g github:<user>/<repo>
+```
+
+Kiểm tra:
+
+```sh
+ocp doctor
+```
+
+## Thiết lập
+
+```sh
+ocp init --proxy-file /duong/dan/proxies.txt
+```
+
+Lệnh này tạo:
+
+- `~/.config/ocp/config.json` — cấu hình
+- `~/.config/ocp/proxies.txt` — bản sao danh sách proxy
+- `~/.config/ocp/state.json` — cooldown, tự sinh khi chạy
+
+Sau đó:
+
+```sh
+ocp probe 10     # kiểm tra 10 proxy còn sống
+ocp list         # xem trạng thái
+ocp              # mở TUI
+```
+
+## Định dạng proxy
+
+Mỗi dòng một proxy, hỗ trợ:
+
+```
+host:port
+host:port:user:pass
+user:pass@host:port
+http://user:pass@host:port
+```
+
+Dòng bắt đầu bằng `#` là ghi chú. Proxy trùng host:port được bỏ qua.
+
+## Lệnh
+
+| Lệnh | Việc |
+|---|---|
+| `ocp` | mở TUI qua proxy còn sống |
+| `ocp "prompt"` | chạy một prompt, tự xoay khi 429 |
+| `ocp list` | bảng proxy + cooldown (30 dòng đầu) |
+| `ocp list --all` | in toàn bộ |
+| `ocp probe [n\|all]` | kiểm tra live, mặc định 10 |
+| `ocp warp on\|off\|status\|rotate` | điều khiển Cloudflare WARP |
+| `ocp init` | tạo cấu hình, nhập proxy |
+| `ocp doctor` | kiểm tra binary, pool, WARP |
+| `ocp config` | in cấu hình đang dùng |
+| `ocp version` | phiên bản |
+
+Cờ hay dùng:
+
+```
+--model <id>          model, mặc định opencode/deepseek-v4.1-flash-free
+--proxy-file <path>   dùng file proxy khác cho lần chạy này
+--max-tries <n>       số proxy thử cho một prompt
+--concurrency <n>     số probe song song
+--timeout <giây>      timeout mỗi lần chạy prompt
+--no-proxy            chạy trực tiếp
+--warp                bật WARP trước khi chạy
+```
+
+## Cấu hình
+
+`~/.config/ocp/config.json`, mọi trường đều có mặc định:
+
+```json
+{
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "proxyFile": "C:\\Users\\me\\.config\\ocp\\proxies.txt",
+  "stateFile": "C:\\Users\\me\\.config\\ocp\\state.json",
+  "opencode": "auto",
+  "maxTries": 6,
+  "concurrency": 6,
+  "runTimeoutSec": 420,
+  "probeTimeoutSec": 100,
+  "limitCooldownMin": 360,
+  "deadCooldownMin": 15,
+  "warp": {
+    "cli": "auto",
+    "proxyUrl": "http://127.0.0.1:40000",
+    "port": 40000
+  }
+}
+```
+
+Biến môi trường ghi đè file:
+
+```
+OCP_MODEL
+OCP_PROXY_FILE
+OCP_STATE
+OCP_OPENCODE
+OCP_CONFIG_DIR
+OPENCODE_BIN
+```
+
+## Cách hoạt động
+
+- `ocp` chọn proxy còn sống theo vòng, đặt `HTTPS_PROXY`/`HTTP_PROXY`, chạy `opencode --standalone`. Cờ `--standalone` là bắt buộc: `opencode run` thường đẩy việc qua service nền, mà service nền không nhận biến môi trường của shell.
+- `ocp probe` chạy mỗi proxy trong thư mục tạm riêng, config tối giản (không MCP, không plugin), database riêng. Probe song song không tranh nhau.
+- Kết quả được phân loại: `ok`, `limited` (hết hạn mức), `dead` (proxy hỏng), `error`.
+- Proxy `limited` nghỉ 6 tiếng, proxy `dead` nghỉ 15 phút. Cursor và cooldown lưu trong `state.json`.
+- Khi chạy prompt, gặp `limited`/`dead` thì tự nhảy proxy kế, tối đa `maxTries` lần.
+
+## WARP
+
+WARP đi qua được cửa client, nhưng IP của nó dùng chung nên phần lớn đã cạn xô. Dùng như lớp dự phòng, không phải nguồn xoay.
+
+```sh
+ocp warp on       # proxy mode tại 127.0.0.1:40000, không đổi route hệ thống
+ocp --warp "..."  # bật WARP rồi chạy prompt
+ocp warp off      # ngắt, trả về mode tunnel
+```
+
+`ocp warp on` cố tình dùng proxy mode. Bật full tunnel giữa phiên sẽ đổi route toàn hệ thống và đứt kết nối đang mở.
+
+## Khắc phục
+
+**opencode binary not found** — cài OpenCode, hoặc `ocp init --opencode <path>`, hoặc đặt `OCP_OPENCODE`.
+
+**no proxy ready** — tất cả đang cooldown. Chờ, hoặc `ocp probe all` để tìm thêm, hoặc thêm proxy mới vào file.
+
+**Mọi proxy đều 429** — IP đã cạn hạn mức ngày. Thêm proxy khác, hoặc chờ qua mốc 00:00.
+
+**Proxy chậm** — proxy công khai thường 20-30 giây mỗi request. Dùng `ocp probe` để lọc, giữ lại những con nhanh.
+
+## Ghi chú
+
+- Hạn mức free tier reset mỗi ngày, tính theo IP.
+- Không có cách nào đổi IP mỗi request. Mỗi proxy là một IP tại một thời điểm.
+- Proxy thấy được host đích và metadata TLS. Chỉ dùng cho free tier; đừng đặt key trả tiền sau lớp proxy này.
+- Mã nguồn không chứa proxy, key, hay đường dẫn máy cá nhân.
+
+## Giấy phép
+
+MIT. Xem `LICENSE`.
+
+Admin @Duc506 (https://t.me/Duc506)
