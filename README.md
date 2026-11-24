@@ -86,6 +86,7 @@ Dòng bắt đầu bằng `#` là ghi chú. Proxy trùng host:port được bỏ
 | `ocp "prompt"` | chạy một prompt, tự xoay khi 429 |
 | `ocp list` | bảng proxy + cooldown (30 dòng đầu) |
 | `ocp list --all` | in toàn bộ |
+| `ocp scan [n\|all]` | quét TCP nhanh, không gọi model |
 | `ocp probe [n\|all]` | kiểm tra live, mặc định 10 |
 | `ocp warp on\|off\|status\|rotate` | điều khiển Cloudflare WARP |
 | `ocp init` | tạo cấu hình, nhập proxy |
@@ -116,6 +117,7 @@ Cờ hay dùng:
   "stateFile": "C:\\Users\\me\\.config\\ocp\\state.json",
   "opencode": "auto",
   "maxTries": 6,
+  "pickTries": 10,
   "concurrency": 6,
   "runTimeoutSec": 420,
   "probeTimeoutSec": 100,
@@ -167,6 +169,10 @@ ocp warp off      # ngắt, trả về mode tunnel
 **no proxy ready** — tất cả đang cooldown. Chờ, hoặc `ocp probe all` để tìm thêm, hoặc thêm proxy mới vào file.
 
 **Mọi proxy đều 429** — IP đã cạn hạn mức ngày. Thêm proxy khác, hoặc chờ qua mốc 00:00.
+
+**`Retry due · attempt 3 · ECONNREFUSED`** — proxy đang chọn đã chết. Bản 1.0.1 kiểm TCP trước khi chạy nên lỗi này chỉ còn khi proxy chết giữa phiên. Chạy `ocp scan` để dọn pool, rồi `ocp probe` để xác nhận.
+
+**no reachable proxy** — không còn proxy nào mở cổng. `ocp scan` để quét, hoặc nạp danh sách mới. Tool dừng sau vài giây, không đợi OpenCode retry 10 lần.
 
 **Proxy chậm** — proxy công khai thường 20-30 giây mỗi request. Dùng `ocp probe` để lọc, giữ lại những con nhanh.
 

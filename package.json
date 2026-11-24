@@ -1,6 +1,6 @@
 {
   "name": "oc-quota",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Run OpenCode free-tier sessions across a proxy pool. One command, any folder.",
   "type": "module",
   "bin": {

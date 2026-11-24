@@ -5,13 +5,14 @@ function needsShell(exe) {
 }
 
 export function runProcess(exe, args, options = {}) {
-  const { env, cwd, timeoutMs = 0, onData = null } = options
+  const { env, cwd, timeoutMs = 0, onData = null, abortOn = null } = options
 
   return new Promise((resolve) => {
     const started = Date.now()
     let stdout = ""
     let stderr = ""
     let timedOut = false
+    let aborted = false
     let settled = false
 
     const child = spawn(exe, args, {
@@ -29,11 +30,20 @@ export function runProcess(exe, args, options = {}) {
       resolve({
         code: code ?? -1,
         timedOut,
+        aborted,
         stdout,
         stderr,
         error: error ?? null,
         ms: Date.now() - started,
       })
+    }
+
+    const maybeAbort = () => {
+      if (aborted || !abortOn) return
+      if (!abortOn(stdout + stderr)) return
+      aborted = true
+      killTree(child)
+      setTimeout(() => finish(-1), 1200)
     }
 
     const timer =
@@ -49,11 +59,13 @@ export function runProcess(exe, args, options = {}) {
       const text = chunk.toString()
       stdout += text
       if (onData) onData(text)
+      maybeAbort()
     })
     child.stderr.on("data", (chunk) => {
       const text = chunk.toString()
       stderr += text
       if (onData) onData(text)
+      maybeAbort()
     })
 
     child.on("error", (error) => finish(-1, error))

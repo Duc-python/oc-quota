@@ -3,6 +3,7 @@ import fs from "node:fs"
 import { loadConfig } from "../src/config.mjs"
 import {
   cmdList,
+  cmdScan,
   cmdProbe,
   cmdRun,
   cmdTui,
@@ -14,7 +15,7 @@ import {
 
 const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
 
-const KNOWN = new Set(["init", "doctor", "list", "ls", "probe", "run", "tui", "warp", "config", "help", "version"])
+const KNOWN = new Set(["init", "doctor", "list", "ls", "scan", "probe", "run", "tui", "warp", "config", "help", "version"])
 
 const argv = process.argv.slice(2)
 const flags = {}
@@ -56,6 +57,7 @@ usage
   ocp run "prompt"         same, explicit
   ocp list                 show pool and cooldowns
   ocp list --all           show every proxy
+  ocp scan [n|all]         fast TCP sweep, no model calls (default all)
   ocp probe [n|all]        live-check n proxies (default 10, "all" for every ready)
   ocp tui                  TUI through the pool
   ocp warp on|off|status|rotate
@@ -103,6 +105,11 @@ const cfg = loadConfig(cliConfig)
 try {
   if (command === "list") {
     cmdList(cfg, { all: flags.all })
+  } else if (command === "scan") {
+    const raw = positional[0] ? positional[0] : "all"
+    const count = raw === "all" ? Number.MAX_SAFE_INTEGER : Number(raw)
+    const concurrency = Number.isFinite(flags.concurrency) ? flags.concurrency : 50
+    await cmdScan(cfg, { count, concurrency })
   } else if (command === "probe") {
     const raw = flags.probeCount ?? (positional[0] ? positional[0] : 10)
     const count = raw === "all" ? Number.MAX_SAFE_INTEGER : Number(raw)

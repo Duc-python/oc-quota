@@ -9,6 +9,7 @@ import { runProcess, runInherit, sleep } from "./process.mjs"
 import { classify, clean } from "./classify.mjs"
 import { table, color, C, minutes, statusText } from "./ui.mjs"
 import { findWarp, warpOn, warpOff, warpStatus, warpRotate, egress } from "./warp.mjs"
+import { proxyAlive } from "./net.mjs"
 
 const NO_PROXY = "localhost,127.0.0.1,::1"
 
@@ -89,6 +90,39 @@ async function mapLimit(items, limit, fn) {
   return results
 }
 
+async function pickAlive(cfg, state, proxies, { attempts = cfg.pickTries || 8, timeoutMs = 2500 } = {}) {
+  for (let index = 0; index < attempts; index++) {
+    const proxy = pickProxy(state, proxies)
+    if (!proxy) return null
+    if (await proxyAlive(proxy, timeoutMs)) return proxy
+    markProxy(state, proxy, "dead", "tcp", cfg)
+    saveState(cfg.stateFile, state)
+    console.log(color(`  skip ${proxy.key} (no tcp)`, C.dim))
+  }
+  return null
+}
+
+export async function cmdScan(cfg, { count, concurrency = 50, timeoutMs = 2500 } = {}) {
+  const proxies = requireProxies(cfg)
+  const state = loadState(cfg.stateFile)
+  const batch = proxies.slice(0, count && count > 0 ? count : proxies.length)
+
+  console.log(`tcp scan ${batch.length} proxies, ${Math.min(concurrency, batch.length)} at a time`)
+
+  const results = await mapLimit(batch, concurrency, async (proxy, index) => {
+    const alive = await proxyAlive(proxy, timeoutMs)
+    markProxy(state, proxy, alive ? "ok" : "dead", alive ? "" : "tcp", cfg)
+    if (alive) console.log(color(`${String(index + 1).padStart(3)}/${batch.length} ${proxy.key} reachable`, C.green))
+    return alive
+  })
+
+  saveState(cfg.stateFile, state)
+  const alive = results.filter(Boolean).length
+  console.log("")
+  console.log(`tcp ${alive}/${results.length} reachable`)
+  return alive
+}
+
 export function cmdList(cfg, { all = false } = {}) {
   const { proxies, error } = loadProxies(cfg.proxyFile)
   const state = loadState(cfg.stateFile)
@@ -144,6 +178,13 @@ export async function cmdProbe(cfg, { count, concurrency } = {}) {
   )
 
   const results = await mapLimit(batch, concurrency, async (proxy, index) => {
+    if (!(await proxyAlive(proxy, 2500))) {
+      markProxy(state, proxy, "dead", "tcp", cfg)
+      saveState(cfg.stateFile, state)
+      console.log(`${String(index + 1).padStart(2)}/${batch.length} ${proxy.key.padEnd(30)} ${statusText("dead").padEnd(10)} tcp unreachable`)
+      return { proxy: proxy.key, status: "dead", note: "tcp", seconds: 0, reply: "tcp unreachable" }
+    }
+
     const dir = path.join(base, `p${index + 1}`)
     fs.mkdirSync(dir, { recursive: true })
 
@@ -206,8 +247,8 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
   for (let attempt = 1; attempt <= tries; attempt++) {
     let proxy = null
     if (!noProxy) {
-      proxy = pickProxy(state, proxies)
-      if (!proxy) throw new Error("no proxy ready; run: ocp probe")
+      proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+      if (!proxy) throw new Error("no reachable proxy; run: ocp scan, then ocp probe")
     }
 
     console.log(color(`attempt ${attempt}/${tries} via ${proxy ? proxy.key : "direct"}`, C.dim))
@@ -217,6 +258,7 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
       cwd: process.cwd(),
       timeoutMs: cfg.runTimeoutSec * 1000,
       onData: (chunk) => process.stdout.write(chunk),
+      abortOn: (text) => (text.match(/Retry due|retrying \(attempt/gi) || []).length >= 3,
     })
 
     const verdict = classify(`${result.stdout}\n${result.stderr}`, result.code, {
@@ -244,9 +286,9 @@ export async function cmdTui(cfg) {
   const exe = requireOpencode(cfg)
   const proxies = requireProxies(cfg)
   const state = loadState(cfg.stateFile)
-  const proxy = pickProxy(state, proxies)
+  const proxy = await pickAlive(cfg, state, proxies, { attempts: Math.min(cfg.pickTries || 8, 6), timeoutMs: 2500 })
 
-  if (!proxy) throw new Error("no proxy ready; run: ocp probe")
+  if (!proxy) throw new Error("no reachable proxy; run: ocp scan, then ocp probe")
 
   markProxy(state, proxy, "ok", "", cfg)
   saveState(cfg.stateFile, state)
@@ -318,6 +360,7 @@ export function cmdInit(cfg, { proxyFile, opencode } = {}) {
     stateFile: cfg.stateFile,
     opencode: exe || "auto",
     maxTries: cfg.maxTries,
+    pickTries: cfg.pickTries,
     concurrency: cfg.concurrency,
     runTimeoutSec: cfg.runTimeoutSec,
     probeTimeoutSec: cfg.probeTimeoutSec,

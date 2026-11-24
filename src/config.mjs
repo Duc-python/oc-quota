@@ -24,6 +24,7 @@ export function defaults() {
     stateFile: path.join(CONFIG_DIR, "state.json"),
     opencode: "auto",
     maxTries: 6,
+    pickTries: 10,
     concurrency: 6,
     runTimeoutSec: 420,
     probeTimeoutSec: 100,
