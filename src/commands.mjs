@@ -102,6 +102,19 @@ async function pickAlive(cfg, state, proxies, { attempts = cfg.pickTries || 8, t
   return null
 }
 
+async function autoRescue(cfg, state, proxies, { concurrency = 40, timeoutMs = 2500 } = {}) {
+  console.log(color(`  pool has no reachable proxy; sweeping ${proxies.length} hosts`, C.yellow))
+  const results = await mapLimit(proxies, concurrency, async (proxy) => {
+    const alive = await proxyAlive(proxy, timeoutMs)
+    if (alive) markProxy(state, proxy, "ok", "", cfg)
+    return alive
+  })
+  saveState(cfg.stateFile, state)
+  const alive = results.filter(Boolean).length
+  console.log(color(`  sweep: ${alive}/${results.length} reachable`, alive ? C.green : C.red))
+  return alive
+}
+
 export async function cmdScan(cfg, { count, concurrency = 50, timeoutMs = 2500 } = {}) {
   const proxies = requireProxies(cfg)
   const state = loadState(cfg.stateFile)
@@ -248,6 +261,10 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
     let proxy = null
     if (!noProxy) {
       proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+      if (!proxy) {
+        const alive = await autoRescue(cfg, state, proxies)
+        if (alive) proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+      }
       if (!proxy) throw new Error("no reachable proxy; run: ocp scan, then ocp probe")
     }
 
@@ -258,7 +275,7 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
       cwd: process.cwd(),
       timeoutMs: cfg.runTimeoutSec * 1000,
       onData: (chunk) => process.stdout.write(chunk),
-      abortOn: (text) => (text.match(/Retry due|retrying \(attempt/gi) || []).length >= 3,
+      abortOn: (text) => (text.match(/Retry due|retrying \(attempt|ECONNREFUSED|ERR_PROXY_TUNNEL/gi) || []).length >= 2,
     })
 
     const verdict = classify(`${result.stdout}\n${result.stderr}`, result.code, {
@@ -286,7 +303,12 @@ export async function cmdTui(cfg) {
   const exe = requireOpencode(cfg)
   const proxies = requireProxies(cfg)
   const state = loadState(cfg.stateFile)
-  const proxy = await pickAlive(cfg, state, proxies, { attempts: Math.min(cfg.pickTries || 8, 6), timeoutMs: 2500 })
+  let proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+
+  if (!proxy) {
+    const alive = await autoRescue(cfg, state, proxies)
+    if (alive) proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+  }
 
   if (!proxy) throw new Error("no reachable proxy; run: ocp scan, then ocp probe")
 

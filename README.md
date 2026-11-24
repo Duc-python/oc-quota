@@ -149,6 +149,9 @@ OPENCODE_BIN
 - Kết quả được phân loại: `ok`, `limited` (hết hạn mức), `dead` (proxy hỏng), `error`.
 - Proxy `limited` nghỉ 6 tiếng, proxy `dead` nghỉ 15 phút. Cursor và cooldown lưu trong `state.json`.
 - Khi chạy prompt, gặp `limited`/`dead` thì tự nhảy proxy kế, tối đa `maxTries` lần.
+- Trước mỗi lần chạy, proxy được kiểm TCP 2,5 giây. Proxy không mở cổng bị đánh `dead` và bỏ qua, không đưa vào OpenCode để nó retry 10 lần.
+- Nếu cả pool đều `dead`, tool tự quét TCP song song toàn bộ danh sách rồi chọn lại — không cần chạy `ocp scan` bằng tay.
+- OpenCode tự retry khi gặp lỗi mạng. Tool đếm số dòng `retrying (attempt N)` và cắt ở lần thứ hai, nên một proxy hỏng chỉ tốn vài giây.
 
 ## WARP
 
@@ -170,7 +173,7 @@ ocp warp off      # ngắt, trả về mode tunnel
 
 **Mọi proxy đều 429** — IP đã cạn hạn mức ngày. Thêm proxy khác, hoặc chờ qua mốc 00:00.
 
-**`Retry due · attempt 3 · ECONNREFUSED`** — proxy đang chọn đã chết. Bản 1.0.1 kiểm TCP trước khi chạy nên lỗi này chỉ còn khi proxy chết giữa phiên. Chạy `ocp scan` để dọn pool, rồi `ocp probe` để xác nhận.
+**`Retry due · attempt 3 · ECONNREFUSED`** — proxy chết giữa phiên. Từ bản 1.0.2, tool kiểm TCP trước mỗi lần chạy, cắt sau 2 lần OpenCode retry, và tự quét lại toàn pool khi không còn proxy nào mở cổng. Sweep 802 host mất khoảng 20 giây.
 
 **no reachable proxy** — không còn proxy nào mở cổng. `ocp scan` để quét, hoặc nạp danh sách mới. Tool dừng sau vài giây, không đợi OpenCode retry 10 lần.
 
