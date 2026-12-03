@@ -30,5 +30,7 @@
 
 ### Added
 
-- `node:test` suite (29 tests), `npm run check`, and a CI workflow on Node
+- `node:test` suite (31 tests), `npm run check`, and a CI workflow on Node
   18/20/22.
+- English `README.md` as the primary documentation, with the Vietnamese
+  translation in `README.vi.md`.
