@@ -7,7 +7,7 @@
     "ocp": "bin/ocp.mjs"
   },
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test",
     "check": "node scripts/check.mjs",
     "ci": "npm run check && npm test"
   },
