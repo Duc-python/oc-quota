@@ -2,10 +2,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { CONFIG_PATH, CONFIG_DIR, expandHome, saveConfig } from "./config.mjs"
+import { writePrivate } from "./files.mjs"
 import { loadProxies } from "./proxies.mjs"
-import { loadState, saveState, pickProxy, markProxy, isCooling, readyProxies } from "./state.mjs"
+import { loadState, saveState, pickProxy, markProxy, isCooling, isLimited, readyProxies, rescueCandidates } from "./state.mjs"
 import { findOpencode } from "./opencode.mjs"
-import { runProcess, runInherit, sleep } from "./process.mjs"
+import { runProcess, runInherit } from "./process.mjs"
 import { classify, clean } from "./classify.mjs"
 import { table, color, C, minutes, statusText } from "./ui.mjs"
 import { findWarp, warpOn, warpOff, warpStatus, warpRotate, egress } from "./warp.mjs"
@@ -14,13 +15,10 @@ import { proxyAlive } from "./net.mjs"
 const NO_PROXY = "localhost,127.0.0.1,::1"
 
 function proxyEnv(proxy) {
-  const env = { ...process.env, NO_PROXY }
-  if (proxy) {
-    env.HTTPS_PROXY = proxy.url
-    env.HTTP_PROXY = proxy.url
-  } else {
-    delete env.HTTPS_PROXY
-    delete env.HTTP_PROXY
+  const env = { ...process.env, NO_PROXY, no_proxy: NO_PROXY }
+  for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]) {
+    if (proxy) env[key] = proxy.url
+    else delete env[key]
   }
   return env
 }
@@ -35,7 +33,7 @@ function requireOpencode(cfg) {
 
 function requireProxies(cfg, { allowEmpty = false } = {}) {
   const { proxies, error } = loadProxies(cfg.proxyFile)
-  if (error) throw new Error(`${error}\nrun: ocp init --proxy-file <path>`)
+  if (error && !allowEmpty) throw new Error(`${error}\nrun: ocp init --proxy-file <path>`)
   if (!proxies.length && !allowEmpty) {
     throw new Error(`proxy list is empty: ${cfg.proxyFile}`)
   }
@@ -103,8 +101,20 @@ async function pickAlive(cfg, state, proxies, { attempts = cfg.pickTries || 8, t
 }
 
 async function autoRescue(cfg, state, proxies, { concurrency = 40, timeoutMs = 2500 } = {}) {
-  console.log(color(`  pool has no reachable proxy; sweeping ${proxies.length} hosts`, C.yellow))
-  const results = await mapLimit(proxies, concurrency, async (proxy) => {
+  const candidates = rescueCandidates(state, proxies)
+  const skipped = proxies.length - candidates.length
+  if (!candidates.length) {
+    console.log(color(`  every proxy is cooling on a quota limit; nothing to rescue`, C.yellow))
+    return 0
+  }
+
+  console.log(
+    color(
+      `  pool has no reachable proxy; sweeping ${candidates.length} hosts${skipped ? ` (skipping ${skipped} limited)` : ""}`,
+      C.yellow,
+    ),
+  )
+  const results = await mapLimit(candidates, concurrency, async (proxy) => {
     const alive = await proxyAlive(proxy, timeoutMs)
     if (alive) markProxy(state, proxy, "ok", "", cfg)
     return alive
@@ -124,7 +134,11 @@ export async function cmdScan(cfg, { count, concurrency = 50, timeoutMs = 2500 }
 
   const results = await mapLimit(batch, concurrency, async (proxy, index) => {
     const alive = await proxyAlive(proxy, timeoutMs)
-    markProxy(state, proxy, alive ? "ok" : "dead", alive ? "" : "tcp", cfg)
+    // A TCP sweep proves reachability, not quota. Never erase a limited
+    // cooldown: that would send the next prompt straight back into a 429.
+    if (!isLimited(state.entries[proxy.key])) {
+      markProxy(state, proxy, alive ? "ok" : "dead", alive ? "" : "tcp", cfg)
+    }
     if (alive) console.log(color(`${String(index + 1).padStart(3)}/${batch.length} ${proxy.key} reachable`, C.green))
     return alive
   })
@@ -164,8 +178,11 @@ export function cmdList(cfg, { all = false } = {}) {
   }
 
   const ready = readyProxies(state, proxies, now).length
+  const limited = proxies.filter((proxy) => isLimited(state.entries[proxy.key], now)).length
   console.log("")
-  console.log(`${proxies.length} proxies, ${ready} ready, ${proxies.length - ready} cooling`)
+  console.log(
+    `${proxies.length} proxies, ${ready} ready, ${limited} limited, ${proxies.length - ready - limited} dead/other cooling`,
+  )
 }
 
 export async function cmdProbe(cfg, { count, concurrency } = {}) {
@@ -182,77 +199,92 @@ export async function cmdProbe(cfg, { count, concurrency } = {}) {
   }
 
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "ocp-probe-"))
-  const configDir = path.join(base, "config")
-  fs.mkdirSync(configDir, { recursive: true })
-  fs.writeFileSync(path.join(configDir, "opencode.json"), probeConfig(cfg.model))
 
   console.log(
     `probing ${batch.length} of ${proxies.length}, ${Math.min(concurrency, batch.length)} at a time, ${cfg.probeTimeoutSec}s cap`,
   )
 
-  const results = await mapLimit(batch, concurrency, async (proxy, index) => {
-    if (!(await proxyAlive(proxy, 2500))) {
-      markProxy(state, proxy, "dead", "tcp", cfg)
+  try {
+    const results = await mapLimit(batch, concurrency, async (proxy, index) => {
+      if (!(await proxyAlive(proxy, 2500))) {
+        markProxy(state, proxy, "dead", "tcp", cfg)
+        saveState(cfg.stateFile, state)
+        console.log(
+          `${String(index + 1).padStart(2)}/${batch.length} ${proxy.key.padEnd(30)} ${statusText("dead").padEnd(10)} tcp unreachable`,
+        )
+        return { proxy: proxy.key, status: "dead", note: "tcp", seconds: 0, reply: "tcp unreachable" }
+      }
+
+      const dir = path.join(base, `p${index + 1}`)
+      const configDir = path.join(dir, "config")
+      fs.mkdirSync(configDir, { recursive: true })
+      // Per-probe config dir: concurrent probes must not share opencode's
+      // auth/session writes.
+      fs.writeFileSync(path.join(configDir, "opencode.json"), probeConfig(cfg.model), { mode: 0o600 })
+
+      const env = {
+        ...proxyEnv(proxy),
+        OPENCODE_CONFIG_DIR: configDir,
+        OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+        OPENCODE_DB: path.join(dir, "oc.db"),
+        OPENCODE_DISABLE_MODELS_FETCH: "1",
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+        OPENCODE_DISABLE_FILEWATCHER: "1",
+        OPENCODE_LOG_LEVEL: "error",
+      }
+
+      const result = await runProcess(
+        exe,
+        ["run", "--standalone", "--model", cfg.model, "Reply with exactly: ok"],
+        { env, cwd: dir, timeoutMs: cfg.probeTimeoutSec * 1000 },
+      )
+      const verdict = classify(`${result.stdout}\n${result.stderr}`, result.code, {
+        timedOut: result.timedOut,
+        expectOk: true,
+      })
+
+      markProxy(state, proxy, verdict.status, verdict.note, cfg)
       saveState(cfg.stateFile, state)
-      console.log(`${String(index + 1).padStart(2)}/${batch.length} ${proxy.key.padEnd(30)} ${statusText("dead").padEnd(10)} tcp unreachable`)
-      return { proxy: proxy.key, status: "dead", note: "tcp", seconds: 0, reply: "tcp unreachable" }
-    }
 
-    const dir = path.join(base, `p${index + 1}`)
-    fs.mkdirSync(dir, { recursive: true })
+      const reply = clean(`${result.stdout} ${result.stderr}`).replace(/\s+/g, " ").trim().slice(0, 60)
+      console.log(
+        `${String(index + 1).padStart(2)}/${batch.length} ${proxy.key.padEnd(30)} ${statusText(verdict.status).padEnd(10)} ${Math.round(result.ms / 1000)}s`,
+      )
 
-    const env = {
-      ...proxyEnv(proxy),
-      OPENCODE_CONFIG_DIR: configDir,
-      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
-      OPENCODE_DB: path.join(dir, "oc.db"),
-      OPENCODE_DISABLE_MODELS_FETCH: "1",
-      OPENCODE_DISABLE_AUTOUPDATE: "1",
-      OPENCODE_DISABLE_FILEWATCHER: "1",
-      OPENCODE_LOG_LEVEL: "error",
-    }
-
-    const result = await runProcess(
-      exe,
-      ["run", "--standalone", "--model", cfg.model, "Reply with exactly: ok"],
-      { env, cwd: dir, timeoutMs: cfg.probeTimeoutSec * 1000 },
-    )
-    const verdict = classify(`${result.stdout}\n${result.stderr}`, result.code, {
-      timedOut: result.timedOut,
-      expectOk: true,
+      return { proxy: proxy.key, status: verdict.status, note: verdict.note, seconds: Math.round(result.ms / 1000), reply }
     })
 
-    markProxy(state, proxy, verdict.status, verdict.note, cfg)
-    saveState(cfg.stateFile, state)
+    const order = { ok: 0, limited: 1, dead: 2, error: 3 }
+    results.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.proxy.localeCompare(b.proxy))
+    const rows = [["proxy", "status", "s", "reply"]]
+    for (const item of results) rows.push([item.proxy, item.status, String(item.seconds), item.reply])
 
-    const reply = clean(`${result.stdout} ${result.stderr}`).replace(/\s+/g, " ").trim().slice(0, 60)
-    console.log(
-      `${String(index + 1).padStart(2)}/${batch.length} ${proxy.key.padEnd(30)} ${statusText(verdict.status).padEnd(10)} ${Math.round(result.ms / 1000)}s`,
-    )
-
-    return { proxy: proxy.key, status: verdict.status, note: verdict.note, seconds: Math.round(result.ms / 1000), reply }
-  })
-
-  fs.rmSync(base, { recursive: true, force: true })
-
-  const order = { ok: 0, limited: 1, dead: 2, error: 3 }
-  results.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.proxy.localeCompare(b.proxy))
-  const rows = [["proxy", "status", "s", "reply"]]
-  for (const item of results) rows.push([item.proxy, item.status, String(item.seconds), item.reply])
-
-  console.log("")
-  console.log(table(rows))
-  const ok = results.filter((item) => item.status === "ok").length
-  const limited = results.filter((item) => item.status === "limited").length
-  console.log("")
-  console.log(`TOTAL ${results.length}  ok ${ok}  limited ${limited}  dead ${results.length - ok - limited}`)
-  return 0
+    console.log("")
+    console.log(table(rows))
+    const ok = results.filter((item) => item.status === "ok").length
+    const limited = results.filter((item) => item.status === "limited").length
+    console.log("")
+    console.log(`TOTAL ${results.length}  ok ${ok}  limited ${limited}  dead ${results.length - ok - limited}`)
+    return 0
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true })
+  }
 }
 
-export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
+async function addWarpProxy(cfg, proxies) {
+  await cmdWarp(cfg, "on")
+  const url = cfg.warp.proxyUrl
+  if (!proxies.some((proxy) => proxy.url === url)) {
+    proxies.unshift({ key: `warp:${url}`, url })
+  }
+}
+
+export async function cmdRun(cfg, prompt, { noProxy = false, maxTries, warp = false } = {}) {
   if (!prompt) throw new Error("empty prompt")
+  if (noProxy && warp) throw new Error("--no-proxy and --warp cannot be combined")
   const exe = requireOpencode(cfg)
-  const proxies = requireProxies(cfg, { allowEmpty: noProxy })
+  const proxies = noProxy ? [] : requireProxies(cfg, { allowEmpty: warp })
+  if (warp) await addWarpProxy(cfg, proxies)
   const state = loadState(cfg.stateFile)
   const tries = Math.max(1, Number(maxTries) || cfg.maxTries)
   let last = null
@@ -265,7 +297,14 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
         const alive = await autoRescue(cfg, state, proxies)
         if (alive) proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
       }
-      if (!proxy) throw new Error("no reachable proxy; run: ocp scan, then ocp probe")
+      if (!proxy) {
+        const ready = readyProxies(state, proxies).length
+        throw new Error(
+          ready
+            ? "no reachable proxy; run: ocp scan, then ocp probe"
+            : "no proxy ready (all cooling); wait for a cooldown or add proxies",
+        )
+      }
     }
 
     console.log(color(`attempt ${attempt}/${tries} via ${proxy ? proxy.key : "direct"}`, C.dim))
@@ -299,9 +338,10 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries } = {}) {
   return 1
 }
 
-export async function cmdTui(cfg) {
+export async function cmdTui(cfg, { warp = false } = {}) {
   const exe = requireOpencode(cfg)
-  const proxies = requireProxies(cfg)
+  const proxies = requireProxies(cfg, { allowEmpty: warp })
+  if (warp) await addWarpProxy(cfg, proxies)
   const state = loadState(cfg.stateFile)
   let proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
 
@@ -310,7 +350,14 @@ export async function cmdTui(cfg) {
     if (alive) proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
   }
 
-  if (!proxy) throw new Error("no reachable proxy; run: ocp scan, then ocp probe")
+  if (!proxy) {
+    const ready = readyProxies(state, proxies).length
+    throw new Error(
+      ready
+        ? "no reachable proxy; run: ocp scan, then ocp probe"
+        : "no proxy ready (all cooling); wait for a cooldown or add proxies",
+    )
+  }
 
   markProxy(state, proxy, "ok", "", cfg)
   saveState(cfg.stateFile, state)
@@ -361,17 +408,17 @@ export function cmdInit(cfg, { proxyFile, opencode } = {}) {
   fs.mkdirSync(CONFIG_DIR, { recursive: true })
 
   const exe = opencode ? path.resolve(expandHome(opencode)) : findOpencode(cfg)
+  if (opencode && !fs.existsSync(exe)) throw new Error(`opencode binary not found: ${exe}`)
 
   if (proxyFile) {
     const source = path.resolve(expandHome(proxyFile))
     if (!fs.existsSync(source)) throw new Error(`proxy file not found: ${source}`)
-    fs.copyFileSync(source, cfg.proxyFile)
+    writePrivate(cfg.proxyFile, fs.readFileSync(source))
     console.log(`imported proxies -> ${cfg.proxyFile}`)
   } else if (!fs.existsSync(cfg.proxyFile)) {
-    fs.mkdirSync(path.dirname(cfg.proxyFile), { recursive: true })
-    fs.writeFileSync(
+    writePrivate(
       cfg.proxyFile,
-      "# one per line\n# host:port\n# host:port:user:pass\n# user:pass@host:port\n",
+      "# one per line\n# host:port\n# host:port:user:pass\n# user:pass@host:port\n# http://user:pass@[2001:db8::1]:8080\n",
     )
     console.log(`created empty proxy file: ${cfg.proxyFile}`)
   }

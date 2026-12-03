@@ -22,6 +22,28 @@ function preferNative(paths) {
   return paths[0] || null
 }
 
+/**
+ * npm on Windows installs a `.cmd` shim that points at a real `.exe`. Resolving
+ * it lets us spawn without a shell, which keeps prompts containing spaces,
+ * quotes or `%` intact.
+ */
+function resolveCmdShim(cmdPath) {
+  try {
+    const text = fs.readFileSync(cmdPath, "utf8")
+    const dir = path.dirname(cmdPath)
+    const match = text.match(/"([^"\r\n]+\.exe)"/i)
+    if (!match) return null
+    const target = path.normalize(
+      match[1]
+        .replace(/%~?dp0%?\\?/gi, `${dir}${path.sep}`)
+        .replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? ""),
+    )
+    return fs.existsSync(target) ? target : null
+  } catch {
+    return null
+  }
+}
+
 export function findOpencode(cfg = {}) {
   if (cfg.opencode && cfg.opencode !== "auto") {
     return fs.existsSync(cfg.opencode) ? cfg.opencode : null
@@ -32,7 +54,11 @@ export function findOpencode(cfg = {}) {
 
   const candidates =
     process.platform === "win32"
-      ? [path.join(process.env.APPDATA || "", "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe")]
+      ? [
+          path.join(process.env.APPDATA || "", "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+          path.join(process.env.APPDATA || "", "npm", "node_modules", "opencode-ai", "bin", "opencode.exe"),
+          path.join(process.env.LOCALAPPDATA || "", "Programs", "opencode", "opencode.exe"),
+        ]
       : [
           path.join(os.homedir(), ".local", "bin", "opencode"),
           path.join(os.homedir(), ".bun", "bin", "opencode"),
@@ -47,7 +73,12 @@ export function findOpencode(cfg = {}) {
   const names = process.platform === "win32" ? ["opencode.exe", "opencode.cmd", "opencode"] : ["opencode"]
   for (const name of names) {
     const hit = preferNative(whichAll(name))
-    if (hit) return hit
+    if (!hit) continue
+    if (/\.(cmd|bat)$/i.test(hit)) {
+      const resolved = resolveCmdShim(hit)
+      if (resolved) return resolved
+    }
+    return hit
   }
 
   return null

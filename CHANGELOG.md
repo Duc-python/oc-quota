@@ -1,0 +1,34 @@
+# Changelog
+
+## 1.0.3 — 2026-12-03
+
+### Fixed
+
+- **Quota cooldowns are no longer erased by a TCP sweep.** `autoRescue()` and
+  `ocp scan` used to mark every reachable proxy `ok`, including proxies cooling
+  on a `limited` (6h) entry. Reachability does not prove quota; a sweep now
+  skips limited proxies, and an all-limited pool reports it instead of burning
+  attempts on exhausted IPs.
+- **`--no-proxy` no longer requires a proxy file.** Direct runs work on a fresh
+  machine without `ocp init`.
+- **Auth failures get the short cooldown.** `Invalid credential` / `401` is
+  classified `dead` (15 min) instead of `limited` (6h).
+- **Round-robin cursor is a global index.** The old `cursor % ready.length`
+  math skipped or repeated proxies whenever the ready set shrank.
+- **Per-probe OpenCode config dirs.** Concurrent `ocp probe` workers no longer
+  share one config directory.
+- **`--warp` works for `run` too**, and WARP is added to the pool for that run
+  (previously only `tui` turned it on).
+- **Unknown flags are rejected**; `--` ends flag parsing so a prompt can start
+  with `-`.
+- **IPv6 and `socks4`/`socks5` proxies** are parsed, and ports are validated.
+- **Windows npm `.cmd` shims resolve to the real `.exe`**, so prompts containing
+  spaces or `%` are not mangled by `cmd.exe`.
+- **Process trees are killed on POSIX** (detached process group), and the
+  abort/timeout timers are cleared once the child settles.
+- **Config, state and proxy files are written atomically with `0600`** on POSIX.
+
+### Added
+
+- `node:test` suite (29 tests), `npm run check`, and a CI workflow on Node
+  18/20/22.

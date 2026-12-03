@@ -1,5 +1,5 @@
 import fs from "node:fs"
-import path from "node:path"
+import { writePrivate } from "./files.mjs"
 
 export function loadState(file) {
   try {
@@ -11,26 +11,51 @@ export function loadState(file) {
 }
 
 export function saveState(file, state) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
   const entries = {}
   for (const key of Object.keys(state.entries).sort()) entries[key] = state.entries[key]
-  fs.writeFileSync(file, JSON.stringify({ cursor: state.cursor, entries }, null, 2) + "\n")
+  const body = JSON.stringify({ cursor: state.cursor, entries }, null, 2) + "\n"
+  writePrivate(file, body)
 }
 
 export function isCooling(entry, now = Date.now()) {
   return Boolean(entry && entry.until && Number(entry.until) > now)
 }
 
+export function isLimited(entry, now = Date.now()) {
+  return Boolean(entry && entry.status === "limited" && isCooling(entry, now))
+}
+
 export function readyProxies(state, proxies, now = Date.now()) {
   return proxies.filter((proxy) => !isCooling(state.entries[proxy.key], now))
 }
 
+/**
+ * Round-robin over the FULL proxy list. The cursor is an index into that list,
+ * so a shrinking/growing ready set never makes it skip or repeat entries.
+ */
 export function pickProxy(state, proxies, now = Date.now()) {
-  const ready = readyProxies(state, proxies, now)
-  if (ready.length === 0) return null
-  const index = Math.abs(Number(state.cursor) || 0) % ready.length
-  state.cursor = (index + 1) % ready.length
-  return ready[index]
+  if (!proxies.length) return null
+  const length = proxies.length
+  const start = (((Number(state.cursor) || 0) % length) + length) % length
+
+  for (let offset = 0; offset < length; offset++) {
+    const index = (start + offset) % length
+    const proxy = proxies[index]
+    if (!isCooling(state.entries[proxy.key], now)) {
+      state.cursor = (index + 1) % length
+      return proxy
+    }
+  }
+  return null
+}
+
+/**
+ * Proxies a rescue sweep may probe. A proxy cooling on a QUOTA limit is left
+ * alone: being TCP-reachable says nothing about its quota, and marking it "ok"
+ * would erase the 6h cooldown and burn attempts on an exhausted IP.
+ */
+export function rescueCandidates(state, proxies, now = Date.now()) {
+  return proxies.filter((proxy) => !isLimited(state.entries[proxy.key], now))
 }
 
 export function markProxy(state, proxy, status, note, cfg) {

@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { writePrivate } from "./files.mjs"
 
 export const HOME = os.homedir()
 
@@ -70,9 +71,8 @@ export function loadConfig(cli = {}) {
 }
 
 export function saveConfig(patch) {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true })
   const current = readConfigFile() || {}
   const next = { ...current, ...patch }
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2) + "\n")
+  writePrivate(CONFIG_PATH, JSON.stringify(next, null, 2) + "\n")
   return CONFIG_PATH
 }

@@ -4,6 +4,49 @@ function needsShell(exe) {
   return process.platform === "win32" && /\.(cmd|bat)$/i.test(String(exe))
 }
 
+/**
+ * `spawn(exe, args, { shell: true })` joins args with spaces and does not quote
+ * them, so a prompt containing spaces would reach cmd.exe split apart. Pass the
+ * prompt through a temp file instead would change the CLI contract; instead we
+ * resolve npm `.cmd` shims to the real `.exe` in `findOpencode()`. This helper
+ * stays as a last-resort fallback and quotes each argument.
+ */
+function quoteWinArg(value) {
+  const text = String(value)
+  if (!text) return '""'
+  if (!/[\s"&|<>^()]/.test(text)) return text
+  return `"${text.replace(/"/g, '\\"')}"`
+}
+
+function spawnCommand(exe, args, options) {
+  if (!needsShell(exe)) return spawn(exe, args, options)
+  const command = [exe, ...args].map(quoteWinArg).join(" ")
+  return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], options)
+}
+
+const activeChildren = new Set()
+let cleanupInstalled = false
+
+function installCleanup() {
+  if (cleanupInstalled) return
+  cleanupInstalled = true
+  const cleanup = () => {
+    for (const child of activeChildren) killTree(child)
+    activeChildren.clear()
+  }
+  process.once("exit", cleanup)
+  for (const [signal, code] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ]) {
+    process.once(signal, () => {
+      cleanup()
+      process.exit(code)
+    })
+  }
+}
+
 export function runProcess(exe, args, options = {}) {
   const { env, cwd, timeoutMs = 0, onData = null, abortOn = null } = options
 
@@ -14,19 +57,27 @@ export function runProcess(exe, args, options = {}) {
     let timedOut = false
     let aborted = false
     let settled = false
+    let hardStop = null
 
-    const child = spawn(exe, args, {
+    const child = spawnCommand(exe, args, {
       env,
       cwd,
       windowsHide: true,
-      shell: needsShell(exe),
+      // A detached child leads its own process group on POSIX, so killTree can
+      // take down the CLI's children as well (opencode spawns helpers).
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     })
+
+    installCleanup()
+    activeChildren.add(child)
 
     const finish = (code, error) => {
       if (settled) return
       settled = true
+      activeChildren.delete(child)
       if (timer) clearTimeout(timer)
+      if (hardStop) clearTimeout(hardStop)
       resolve({
         code: code ?? -1,
         timedOut,
@@ -43,7 +94,7 @@ export function runProcess(exe, args, options = {}) {
       if (!abortOn(stdout + stderr)) return
       aborted = true
       killTree(child)
-      setTimeout(() => finish(-1), 1200)
+      hardStop = setTimeout(() => finish(-1), 1200)
     }
 
     const timer =
@@ -51,7 +102,7 @@ export function runProcess(exe, args, options = {}) {
         ? setTimeout(() => {
             timedOut = true
             killTree(child)
-            setTimeout(() => finish(-1), 1500)
+            hardStop = setTimeout(() => finish(-1), 1500)
           }, timeoutMs)
         : null
 
@@ -76,14 +127,14 @@ export function runProcess(exe, args, options = {}) {
 export function runInherit(exe, args, options = {}) {
   const { env, cwd } = options
   return new Promise((resolve) => {
-    const child = spawn(exe, args, { env, cwd, stdio: "inherit", windowsHide: false, shell: needsShell(exe) })
+    const child = spawnCommand(exe, args, { env, cwd, stdio: "inherit", windowsHide: false })
     child.on("error", () => resolve(-1))
     child.on("close", (code) => resolve(code ?? -1))
   })
 }
 
 export function killTree(child) {
-  if (!child || child.killed) return
+  if (!child || child.killed || !child.pid) return
   if (process.platform === "win32") {
     try {
       spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
@@ -91,8 +142,12 @@ export function killTree(child) {
     return
   }
   try {
-    child.kill("SIGKILL")
-  } catch {}
+    process.kill(-child.pid, "SIGKILL")
+  } catch {
+    try {
+      child.kill("SIGKILL")
+    } catch {}
+  }
 }
 
 export function sleep(ms) {

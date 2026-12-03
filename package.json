@@ -1,24 +1,41 @@
 {
   "name": "oc-quota",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Run OpenCode free-tier sessions across a proxy pool. One command, any folder.",
   "type": "module",
   "bin": {
     "ocp": "bin/ocp.mjs"
   },
+  "scripts": {
+    "test": "node --test test/",
+    "check": "node scripts/check.mjs",
+    "ci": "npm run check && npm test"
+  },
   "engines": {
     "node": ">=18"
   },
   "license": "MIT",
+  "author": "Duc-python",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Duc-python/oc-quota.git"
+  },
+  "homepage": "https://github.com/Duc-python/oc-quota#readme",
+  "bugs": {
+    "url": "https://github.com/Duc-python/oc-quota/issues"
+  },
   "files": [
     "bin",
     "src",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "keywords": [
     "opencode",
     "proxy",
-    "cli"
+    "cli",
+    "quota",
+    "free-tier"
   ]
 }
