@@ -211,5 +211,3 @@ Xem [CHANGELOG.md](CHANGELOG.md) cho các bản phát hành.
 ## Giấy phép
 
 MIT. Xem `LICENSE`.
-
-Admin @Duc506 (https://t.me/Duc506)
