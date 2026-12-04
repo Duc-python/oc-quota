@@ -33,7 +33,7 @@ export function readyProxies(state, proxies, now = Date.now()) {
  * Round-robin over the FULL proxy list. The cursor is an index into that list,
  * so a shrinking/growing ready set never makes it skip or repeat entries.
  */
-export function pickProxy(state, proxies, now = Date.now()) {
+export function pickProxy(state, proxies, now = Date.now(), exclude = null) {
   if (!proxies.length) return null
   const length = proxies.length
   const start = (((Number(state.cursor) || 0) % length) + length) % length
@@ -41,12 +41,51 @@ export function pickProxy(state, proxies, now = Date.now()) {
   for (let offset = 0; offset < length; offset++) {
     const index = (start + offset) % length
     const proxy = proxies[index]
+    if (exclude && exclude.has(proxy.key)) continue
     if (!isCooling(state.entries[proxy.key], now)) {
       state.cursor = (index + 1) % length
       return proxy
     }
   }
   return null
+}
+
+/**
+ * Machine-readable pool counters. Deliberately carries no proxy URLs: callers
+ * (Codeman, scripts) only need keys, and credentials must never leave the
+ * proxy file.
+ */
+export function poolSummary(state, proxies, now = Date.now()) {
+  const ready = readyProxies(state, proxies, now)
+  const limited = proxies.filter((proxy) => isLimited(state.entries[proxy.key], now)).length
+  const cooling = proxies.filter((proxy) => isCooling(state.entries[proxy.key], now)).length
+  let earliestCooldownAt = null
+  for (const proxy of proxies) {
+    const until = Number(state.entries[proxy.key]?.until) || 0
+    if (until > now && (earliestCooldownAt === null || until < earliestCooldownAt)) {
+      earliestCooldownAt = until
+    }
+  }
+  return {
+    total: proxies.length,
+    ready: ready.length,
+    limited,
+    dead: Math.max(0, cooling - limited),
+    earliestCooldownAt,
+  }
+}
+
+/** Safe per-proxy view for `status --json`; never includes a URL. */
+export function stateEntries(state, proxies, now = Date.now()) {
+  return proxies.map((proxy) => {
+    const entry = state.entries[proxy.key]
+    return {
+      key: proxy.key,
+      status: entry?.status ?? "new",
+      until: entry && Number(entry.until) > now ? Number(entry.until) : null,
+      note: entry?.note ?? "",
+    }
+  })
 }
 
 /**

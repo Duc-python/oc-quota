@@ -3,10 +3,22 @@ import os from "node:os"
 import path from "node:path"
 import { CONFIG_PATH, CONFIG_DIR, expandHome, saveConfig } from "./config.mjs"
 import { writePrivate } from "./files.mjs"
+import { withStateLock } from "./lock.mjs"
 import { loadProxies } from "./proxies.mjs"
-import { loadState, saveState, pickProxy, markProxy, isCooling, isLimited, readyProxies, rescueCandidates } from "./state.mjs"
+import {
+  loadState,
+  saveState,
+  pickProxy,
+  markProxy,
+  isCooling,
+  isLimited,
+  readyProxies,
+  rescueCandidates,
+  poolSummary,
+  stateEntries,
+} from "./state.mjs"
 import { findOpencode } from "./opencode.mjs"
-import { runProcess, runInherit } from "./process.mjs"
+import { runProcess, runInheritExec } from "./process.mjs"
 import { classify, clean } from "./classify.mjs"
 import { table, color, C, minutes, statusText } from "./ui.mjs"
 import { findWarp, warpOn, warpOff, warpStatus, warpRotate, egress } from "./warp.mjs"
@@ -88,66 +100,103 @@ async function mapLimit(items, limit, fn) {
   return results
 }
 
-async function pickAlive(cfg, state, proxies, { attempts = cfg.pickTries || 8, timeoutMs = 2500 } = {}) {
-  for (let index = 0; index < attempts; index++) {
-    const proxy = pickProxy(state, proxies)
-    if (!proxy) return null
-    if (await proxyAlive(proxy, timeoutMs)) return proxy
-    markProxy(state, proxy, "dead", "tcp", cfg)
+/**
+ * Load, mutate and save the state under the cross-process lock. `saveState`
+ * rewrites the whole document, so every mutation path goes through here rather
+ * than through a state object that may already be stale.
+ */
+async function updateState(cfg, mutate) {
+  return withStateLock(cfg.stateFile, () => {
+    const state = loadState(cfg.stateFile)
+    const result = mutate(state)
     saveState(cfg.stateFile, state)
+    return result
+  })
+}
+
+async function readPool(cfg, proxies) {
+  return withStateLock(cfg.stateFile, () => poolSummary(loadState(cfg.stateFile), proxies))
+}
+
+async function pickAlive(cfg, proxies, { exclude = [], attempts = cfg.pickTries || 8, timeoutMs = 2500 } = {}) {
+  const excluded = new Set(exclude)
+  for (let index = 0; index < attempts; index++) {
+    const proxy = await withStateLock(cfg.stateFile, () => {
+      const state = loadState(cfg.stateFile)
+      const picked = pickProxy(state, proxies, Date.now(), excluded)
+      // Persist the cursor even when the proxy turns out to be dead: the next
+      // pick must start after it, not retry the same host forever.
+      if (picked) saveState(cfg.stateFile, state)
+      return picked
+    })
+    if (!proxy) return null
+    if (await proxyAlive(proxy, timeoutMs)) {
+      await updateState(cfg, (state) => markProxy(state, proxy, "ok", "", cfg))
+      return proxy
+    }
+    await updateState(cfg, (state) => markProxy(state, proxy, "dead", "tcp", cfg))
+    excluded.add(proxy.key)
     console.log(color(`  skip ${proxy.key} (no tcp)`, C.dim))
   }
   return null
 }
 
-async function autoRescue(cfg, state, proxies, { concurrency = 40, timeoutMs = 2500 } = {}) {
-  const candidates = rescueCandidates(state, proxies)
-  const skipped = proxies.length - candidates.length
-  if (!candidates.length) {
-    console.log(color(`  every proxy is cooling on a quota limit; nothing to rescue`, C.yellow))
-    return 0
-  }
+async function autoRescue(cfg, proxies, { concurrency = 40, timeoutMs = 2500 } = {}) {
+  // A rescue sweep is rare and bounded; holding the lock keeps the sweep's
+  // `ok` marks from racing a concurrent pick. It never runs during a long
+  // model call, only during TCP checks.
+  return withStateLock(cfg.stateFile, async () => {
+    const state = loadState(cfg.stateFile)
+    const candidates = rescueCandidates(state, proxies)
+    const skipped = proxies.length - candidates.length
+    if (!candidates.length) {
+      console.log(color(`  every proxy is cooling on a quota limit; nothing to rescue`, C.yellow))
+      return 0
+    }
 
-  console.log(
-    color(
-      `  pool has no reachable proxy; sweeping ${candidates.length} hosts${skipped ? ` (skipping ${skipped} limited)` : ""}`,
-      C.yellow,
-    ),
-  )
-  const results = await mapLimit(candidates, concurrency, async (proxy) => {
-    const alive = await proxyAlive(proxy, timeoutMs)
-    if (alive) markProxy(state, proxy, "ok", "", cfg)
+    console.log(
+      color(
+        `  pool has no reachable proxy; sweeping ${candidates.length} hosts${skipped ? ` (skipping ${skipped} limited)` : ""}`,
+        C.yellow,
+      ),
+    )
+    const results = await mapLimit(candidates, concurrency, async (proxy) => {
+      const alive = await proxyAlive(proxy, timeoutMs)
+      if (alive) markProxy(state, proxy, "ok", "", cfg)
+      return alive
+    })
+    saveState(cfg.stateFile, state)
+    const alive = results.filter(Boolean).length
+    console.log(color(`  sweep: ${alive}/${results.length} reachable`, alive ? C.green : C.red))
     return alive
   })
-  saveState(cfg.stateFile, state)
-  const alive = results.filter(Boolean).length
-  console.log(color(`  sweep: ${alive}/${results.length} reachable`, alive ? C.green : C.red))
-  return alive
 }
 
 export async function cmdScan(cfg, { count, concurrency = 50, timeoutMs = 2500 } = {}) {
   const proxies = requireProxies(cfg)
-  const state = loadState(cfg.stateFile)
   const batch = proxies.slice(0, count && count > 0 ? count : proxies.length)
 
   console.log(`tcp scan ${batch.length} proxies, ${Math.min(concurrency, batch.length)} at a time`)
 
-  const results = await mapLimit(batch, concurrency, async (proxy, index) => {
-    const alive = await proxyAlive(proxy, timeoutMs)
-    // A TCP sweep proves reachability, not quota. Never erase a limited
-    // cooldown: that would send the next prompt straight back into a 429.
-    if (!isLimited(state.entries[proxy.key])) {
-      markProxy(state, proxy, alive ? "ok" : "dead", alive ? "" : "tcp", cfg)
-    }
-    if (alive) console.log(color(`${String(index + 1).padStart(3)}/${batch.length} ${proxy.key} reachable`, C.green))
+  return withStateLock(cfg.stateFile, async () => {
+    const state = loadState(cfg.stateFile)
+    const results = await mapLimit(batch, concurrency, async (proxy, index) => {
+      const alive = await proxyAlive(proxy, timeoutMs)
+      // A TCP sweep proves reachability, not quota. Never erase a limited
+      // cooldown: that would send the next prompt straight back into a 429.
+      if (!isLimited(state.entries[proxy.key])) {
+        markProxy(state, proxy, alive ? "ok" : "dead", alive ? "" : "tcp", cfg)
+      }
+      if (alive) console.log(color(`${String(index + 1).padStart(3)}/${batch.length} ${proxy.key} reachable`, C.green))
+      return alive
+    })
+
+    saveState(cfg.stateFile, state)
+    const alive = results.filter(Boolean).length
+    console.log("")
+    console.log(`tcp ${alive}/${results.length} reachable`)
     return alive
   })
-
-  saveState(cfg.stateFile, state)
-  const alive = results.filter(Boolean).length
-  console.log("")
-  console.log(`tcp ${alive}/${results.length} reachable`)
-  return alive
 }
 
 export function cmdList(cfg, { all = false } = {}) {
@@ -185,6 +234,172 @@ export function cmdList(cfg, { all = false } = {}) {
   )
 }
 
+function emitJson(value) {
+  console.log(JSON.stringify(value))
+}
+
+function proxyFileFailure(cfg, error) {
+  return {
+    ok: false,
+    error: "proxy_file",
+    message: error,
+    config: { proxyFile: cfg.proxyFile, stateFile: cfg.stateFile },
+    pool: { total: 0, ready: 0, limited: 0, dead: 0, earliestCooldownAt: null },
+  }
+}
+
+/**
+ * Machine-readable proxy selection for Codeman. Returns only the proxy KEY:
+ * the URL (with credentials) never leaves the proxy file. JSON mode exits 0
+ * even when no proxy is ready so callers can parse `ok:false` without treating
+ * a normal "pool exhausted" state as a process crash.
+ */
+export async function cmdPick(cfg, { exclude = [], json = false, attempts = 3, timeoutMs = 2500 } = {}) {
+  const { proxies, error } = loadProxies(cfg.proxyFile)
+  if (error) {
+    const result = proxyFileFailure(cfg, error)
+    if (json) emitJson(result)
+    else console.error(`ocp: ${error}`)
+    return json ? 0 : 1
+  }
+  if (!proxies.length) {
+    const result = {
+      ok: false,
+      error: "no_proxies",
+      config: { proxyFile: cfg.proxyFile, stateFile: cfg.stateFile },
+      pool: { total: 0, ready: 0, limited: 0, dead: 0, earliestCooldownAt: null },
+    }
+    if (json) emitJson(result)
+    else console.error(`ocp: proxy list is empty: ${cfg.proxyFile}`)
+    return json ? 0 : 1
+  }
+
+  const excluded = new Set(exclude)
+  let lastError = null
+
+  for (let index = 0; index < Math.max(1, Number(attempts) || 3); index++) {
+    const proxy = await withStateLock(cfg.stateFile, () => {
+      const state = loadState(cfg.stateFile)
+      const picked = pickProxy(state, proxies, Date.now(), excluded)
+      if (picked) saveState(cfg.stateFile, state)
+      return picked
+    })
+    if (!proxy) break
+
+    if (await proxyAlive(proxy, timeoutMs)) {
+      await updateState(cfg, (state) => markProxy(state, proxy, "ok", "", cfg))
+      const pool = await readPool(cfg, proxies)
+      const result = { ok: true, proxy: { key: proxy.key }, pool }
+      if (json) emitJson(result)
+      else console.log(proxy.key)
+      return 0
+    }
+
+    await updateState(cfg, (state) => markProxy(state, proxy, "dead", "tcp", cfg))
+    excluded.add(proxy.key)
+    lastError = "tcp"
+  }
+
+  const pool = await readPool(cfg, proxies)
+  const result = {
+    ok: false,
+    error: pool.ready > 0 ? "no_reachable_proxy" : "no_proxy_ready",
+    lastError,
+    config: { proxyFile: cfg.proxyFile, stateFile: cfg.stateFile },
+    pool,
+  }
+  if (json) emitJson(result)
+  else {
+    console.error(
+      pool.ready > 0
+        ? "ocp: no reachable proxy; run: ocp scan, then ocp probe"
+        : "ocp: no proxy ready (all cooling); wait for a cooldown or add proxies",
+    )
+  }
+  return json ? 0 : 1
+}
+
+export async function cmdReport(cfg, { proxyKey, status, note = "", json = false } = {}) {
+  const allowed = new Set(["ok", "limited", "dead"])
+  if (!proxyKey) throw new Error("--proxy is required")
+  if (!allowed.has(status)) throw new Error("--status must be ok, limited or dead")
+
+  const { proxies, error } = loadProxies(cfg.proxyFile)
+  if (error) {
+    const result = proxyFileFailure(cfg, error)
+    if (json) emitJson(result)
+    else console.error(`ocp: ${error}`)
+    return json ? 0 : 1
+  }
+
+  const proxy = proxies.find((item) => item.key === proxyKey)
+  if (!proxy) {
+    const result = { ok: false, error: "proxy_not_found", proxy: { key: proxyKey } }
+    if (json) emitJson(result)
+    else console.error(`ocp: proxy not found: ${proxyKey}`)
+    return json ? 0 : 1
+  }
+
+  const safeNote = String(note).replace(/[\r\n]+/g, " ").trim().slice(0, 200)
+  const entry = await updateState(cfg, (state) => {
+    markProxy(state, proxy, status, safeNote, cfg)
+    return state.entries[proxy.key]
+  })
+
+  const result = {
+    ok: true,
+    proxy: {
+      key: proxy.key,
+      status: entry.status,
+      until: Number(entry.until) > 0 ? Number(entry.until) : null,
+      note: entry.note ?? "",
+    },
+  }
+  if (json) emitJson(result)
+  else console.log(`${proxy.key} ${entry.status}${entry.until ? ` until ${new Date(entry.until).toISOString()}` : ""}`)
+  return 0
+}
+
+export function cmdStatus(cfg, { json = false, all = false } = {}) {
+  const { proxies, error } = loadProxies(cfg.proxyFile)
+  const state = loadState(cfg.stateFile)
+  const pool = poolSummary(state, proxies)
+  const entries = stateEntries(state, proxies).filter(
+    (entry) => all || entry.status !== "new" || entry.until !== null,
+  )
+
+  if (json) {
+    emitJson({
+      ok: !error,
+      ...(error ? { error: "proxy_file", message: error } : {}),
+      config: { model: cfg.model, proxyFile: cfg.proxyFile, stateFile: cfg.stateFile },
+      pool,
+      entries,
+    })
+    return 0
+  }
+
+  console.log(`config    ${CONFIG_PATH}`)
+  console.log(`model     ${cfg.model}`)
+  console.log(`proxies   ${cfg.proxyFile}`)
+  if (error) console.log(color(error, C.yellow))
+  console.log("")
+  if (entries.length) {
+    const rows = [["proxy", "status", "cooldown"]]
+    for (const entry of entries) {
+      rows.push([entry.key, entry.status, entry.until ? minutes(entry.until - Date.now()) : ""])
+    }
+    console.log(table(rows))
+  } else {
+    console.log("no proxy state yet")
+  }
+  console.log("")
+  console.log(
+    `${pool.total} proxies, ${pool.ready} ready, ${pool.limited} limited, ${pool.dead} dead/other cooling`,
+  )
+  return 0
+}
+
 export async function cmdProbe(cfg, { count, concurrency } = {}) {
   const exe = requireOpencode(cfg)
   const proxies = requireProxies(cfg)
@@ -207,8 +422,7 @@ export async function cmdProbe(cfg, { count, concurrency } = {}) {
   try {
     const results = await mapLimit(batch, concurrency, async (proxy, index) => {
       if (!(await proxyAlive(proxy, 2500))) {
-        markProxy(state, proxy, "dead", "tcp", cfg)
-        saveState(cfg.stateFile, state)
+        await updateState(cfg, (fresh) => markProxy(fresh, proxy, "dead", "tcp", cfg))
         console.log(
           `${String(index + 1).padStart(2)}/${batch.length} ${proxy.key.padEnd(30)} ${statusText("dead").padEnd(10)} tcp unreachable`,
         )
@@ -243,8 +457,12 @@ export async function cmdProbe(cfg, { count, concurrency } = {}) {
         expectOk: true,
       })
 
-      markProxy(state, proxy, verdict.status, verdict.note, cfg)
-      saveState(cfg.stateFile, state)
+      await updateState(cfg, (fresh) => {
+        // A concurrent probe may have marked this proxy limited while the model
+        // call was in flight; a TCP/ok result must not erase that quota window.
+        if (isLimited(fresh.entries[proxy.key]) && verdict.status === "ok") return
+        markProxy(fresh, proxy, verdict.status, verdict.note, cfg)
+      })
 
       const reply = clean(`${result.stdout} ${result.stderr}`).replace(/\s+/g, " ").trim().slice(0, 60)
       console.log(
@@ -285,22 +503,21 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries, warp = fa
   const exe = requireOpencode(cfg)
   const proxies = noProxy ? [] : requireProxies(cfg, { allowEmpty: warp })
   if (warp) await addWarpProxy(cfg, proxies)
-  const state = loadState(cfg.stateFile)
   const tries = Math.max(1, Number(maxTries) || cfg.maxTries)
   let last = null
 
   for (let attempt = 1; attempt <= tries; attempt++) {
     let proxy = null
     if (!noProxy) {
-      proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+      proxy = await pickAlive(cfg, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
       if (!proxy) {
-        const alive = await autoRescue(cfg, state, proxies)
-        if (alive) proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+        const alive = await autoRescue(cfg, proxies)
+        if (alive) proxy = await pickAlive(cfg, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
       }
       if (!proxy) {
-        const ready = readyProxies(state, proxies).length
+        const pool = await readPool(cfg, proxies)
         throw new Error(
-          ready
+          pool.ready
             ? "no reachable proxy; run: ocp scan, then ocp probe"
             : "no proxy ready (all cooling); wait for a cooldown or add proxies",
         )
@@ -323,8 +540,7 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries, warp = fa
     })
 
     if (proxy) {
-      markProxy(state, proxy, verdict.status, verdict.note, cfg)
-      saveState(cfg.stateFile, state)
+      await updateState(cfg, (state) => markProxy(state, proxy, verdict.status, verdict.note, cfg))
     }
 
     if (verdict.status === "ok") return 0
@@ -338,32 +554,61 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries, warp = fa
   return 1
 }
 
-export async function cmdTui(cfg, { warp = false } = {}) {
+/** Pure argv builder for `ocp tui`; exported so the forwarding contract is testable. */
+export function buildTuiArgs({ model, sessionId, extraArgs = [] } = {}) {
+  const args = ["--standalone"]
+  if (model) args.push("--model", String(model))
+  if (sessionId) args.push("--session", String(sessionId))
+  for (const arg of extraArgs) args.push(String(arg))
+  return args
+}
+
+export async function cmdTui(
+  cfg,
+  { warp = false, proxyKey = null, sessionId = null, model = null, extraArgs = [] } = {},
+) {
+  if (warp && proxyKey) throw new Error("--warp and --proxy cannot be combined")
   const exe = requireOpencode(cfg)
   const proxies = requireProxies(cfg, { allowEmpty: warp })
   if (warp) await addWarpProxy(cfg, proxies)
-  const state = loadState(cfg.stateFile)
-  let proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
 
-  if (!proxy) {
-    const alive = await autoRescue(cfg, state, proxies)
-    if (alive) proxy = await pickAlive(cfg, state, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+  let proxy = null
+  if (proxyKey) {
+    proxy = proxies.find((item) => item.key === proxyKey) || null
+    if (!proxy) throw new Error(`proxy not found: ${proxyKey}`)
+    const entry = await withStateLock(cfg.stateFile, () => loadState(cfg.stateFile).entries[proxyKey])
+    if (isCooling(entry)) {
+      const until = new Date(Number(entry.until)).toISOString()
+      throw new Error(`proxy ${proxyKey} is cooling until ${until}`)
+    }
+    if (!(await proxyAlive(proxy, 2500))) {
+      await updateState(cfg, (state) => markProxy(state, proxy, "dead", "tcp", cfg))
+      throw new Error(`proxy unreachable: ${proxyKey}`)
+    }
+  } else {
+    proxy = await pickAlive(cfg, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+    if (!proxy) {
+      const alive = await autoRescue(cfg, proxies)
+      if (alive) proxy = await pickAlive(cfg, proxies, { attempts: cfg.pickTries || 8, timeoutMs: 2500 })
+    }
   }
 
   if (!proxy) {
-    const ready = readyProxies(state, proxies).length
+    const pool = await readPool(cfg, proxies)
     throw new Error(
-      ready
+      pool.ready
         ? "no reachable proxy; run: ocp scan, then ocp probe"
         : "no proxy ready (all cooling); wait for a cooldown or add proxies",
     )
   }
 
-  markProxy(state, proxy, "ok", "", cfg)
-  saveState(cfg.stateFile, state)
-  console.log(`TUI via ${proxy.key}`)
+  await updateState(cfg, (state) => markProxy(state, proxy, "ok", "", cfg))
+  // stderr: a TUI's stdout belongs to the agent, and machine callers must be
+  // able to parse their own output without this banner in the way.
+  console.error(`TUI via ${proxy.key}`)
 
-  return runInherit(exe, ["--standalone"], { env: proxyEnv(proxy), cwd: process.cwd() })
+  const args = buildTuiArgs({ model, sessionId, extraArgs })
+  return runInheritExec(exe, args, { env: proxyEnv(proxy), cwd: process.cwd() })
 }
 
 function printEgress(cfg) {

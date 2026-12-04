@@ -133,6 +133,35 @@ export function runInherit(exe, args, options = {}) {
   })
 }
 
+/**
+ * Replace this process with the target on POSIX when Node supports execve.
+ *
+ * A tmux pane runs `ocp`, which then runs `opencode`. If Codeman respawns the
+ * pane, tmux signals the pane's process; a surviving `ocp` parent can keep an
+ * orphaned OpenCode alive, still holding the old proxy and the session DB.
+ * `execve` makes OpenCode the pane process itself, so the kill lands where it
+ * should. Windows keeps the existing child + taskkill path (runInherit).
+ */
+export function runInheritExec(exe, args, options = {}) {
+  const { env, cwd } = options
+  if (process.platform === "win32" || typeof process.execve !== "function") {
+    return runInherit(exe, args, { env, cwd })
+  }
+
+  return new Promise((resolve) => {
+    try {
+      if (cwd) process.chdir(cwd)
+      process.execve(exe, [exe, ...args], env ?? process.env)
+      // execve only returns by throwing; the resolve below is a safety net for
+      // a runtime that silently fails to replace the image.
+      resolve(-1)
+    } catch (error) {
+      console.error(`ocp: exec failed: ${error instanceof Error ? error.message : error}`)
+      resolve(-1)
+    }
+  })
+}
+
 export function killTree(child) {
   if (!child || child.killed || !child.pid) return
   if (process.platform === "win32") {

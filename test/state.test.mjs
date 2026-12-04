@@ -7,6 +7,8 @@ import {
   isLimited,
   readyProxies,
   rescueCandidates,
+  poolSummary,
+  stateEntries,
 } from "../src/state.mjs"
 
 const cfg = { limitCooldownMin: 360, deadCooldownMin: 15 }
@@ -73,4 +75,35 @@ test("dead entries come back after the short cooldown", () => {
   markProxy(state, proxies[0], "dead", "tcp", cfg)
   const entry = state.entries["a:1"]
   assert.equal(isCooling(entry, Date.now() + 16 * 60 * 1000), false)
+})
+
+test("pickProxy skips excluded keys without marking them", () => {
+  const state = fresh()
+  const picked = pickProxy(state, proxies, Date.now(), new Set(["a:1"]))
+  assert.equal(picked.key, "b:2")
+  assert.equal(state.entries["a:1"], undefined)
+})
+
+test("poolSummary counts ready, limited and other cooling entries", () => {
+  const state = fresh()
+  markProxy(state, proxies[0], "limited", "free limit", cfg)
+  markProxy(state, proxies[1], "dead", "tcp", cfg)
+  const summary = poolSummary(state, proxies)
+  assert.equal(summary.total, 3)
+  assert.equal(summary.ready, 1)
+  assert.equal(summary.limited, 1)
+  assert.equal(summary.dead, 1)
+  assert.ok(summary.earliestCooldownAt > Date.now())
+})
+
+test("stateEntries never includes a URL", () => {
+  const state = fresh()
+  markProxy(state, proxies[0], "limited", "free limit", cfg)
+  const entries = stateEntries(state, proxies)
+  assert.deepEqual(entries[0], {
+    key: "a:1",
+    status: "limited",
+    until: state.entries["a:1"].until,
+    note: "free limit",
+  })
 })
