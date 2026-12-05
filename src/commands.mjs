@@ -555,9 +555,10 @@ export async function cmdRun(cfg, prompt, { noProxy = false, maxTries, warp = fa
 }
 
 /** Pure argv builder for `ocp tui`; exported so the forwarding contract is testable. */
-export function buildTuiArgs({ model, sessionId, extraArgs = [] } = {}) {
+export function buildTuiArgs({ sessionId, extraArgs = [] } = {}) {
   const args = ["--standalone"]
-  if (model) args.push("--model", String(model))
+  // OpenCode 2.4.4's TUI accepts no --model flag (only `run` does); the model
+  // is selected in OpenCode's own config/UI. Keep it out of the TUI argv.
   if (sessionId) args.push("--session", String(sessionId))
   for (const arg of extraArgs) args.push(String(arg))
   return args
@@ -607,7 +608,7 @@ export async function cmdTui(
   // able to parse their own output without this banner in the way.
   console.error(`TUI via ${proxy.key}`)
 
-  const args = buildTuiArgs({ model, sessionId, extraArgs })
+  const args = buildTuiArgs({ sessionId, extraArgs })
   return runInheritExec(exe, args, { env: proxyEnv(proxy), cwd: process.cwd() })
 }
 

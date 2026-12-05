@@ -53,12 +53,11 @@ function close(server) {
   return new Promise((resolve) => server.close(resolve))
 }
 
-test("buildTuiArgs forwards model, session and extra args after --standalone", () => {
+test("buildTuiArgs forwards session and extra args after --standalone, never --model", () => {
   assert.deepEqual(buildTuiArgs(), ["--standalone"])
+  // OpenCode 2.4.4's TUI rejects --model; a caller-supplied model must not leak out.
   assert.deepEqual(buildTuiArgs({ model: "opencode/x", sessionId: "ses_abc", extraArgs: ["--auto"] }), [
     "--standalone",
-    "--model",
-    "opencode/x",
     "--session",
     "ses_abc",
     "--auto",
