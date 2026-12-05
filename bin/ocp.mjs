@@ -93,8 +93,8 @@ usage
   ocp "prompt"             run one prompt
   ocp run "prompt"         same, explicit
   ocp tui                  TUI through the pool
-  ocp tui --proxy <key> --session <id> --model <id>
-                           TUI through one pinned proxy; forwards OpenCode flags
+  ocp tui --proxy <key> --session <id>
+                           TUI through one pinned proxy and session
   ocp tui -- <opencode args...>
                            forward arbitrary OpenCode arguments
   ocp pick --json          pick the next reachable proxy (key only, no URL)
@@ -111,7 +111,7 @@ usage
   ocp config               show the active configuration
 
 flags
-  --model <id>             model id (default: opencode/deepseek-v4.1-flash-free)
+  --model <id>             model for run/probe; the TUI uses OpenCode's own config
   --proxy-file <path>      proxy list for this run
   --state <path>           state file for this run
   --opencode <path>        opencode binary

@@ -108,7 +108,7 @@ The proxy and state files are written with `0600` permissions on POSIX.
 Common flags:
 
 ```
---model <id>          model, defaults to opencode/deepseek-v4.1-flash-free
+--model <id>          model for run/probe; the TUI uses OpenCode's own config
 --proxy-file <path>   use a different proxy file for this run
 --max-tries <n>       proxies to try for one prompt
 --concurrency <n>     parallel probes
@@ -117,6 +117,33 @@ Common flags:
 --warp                enable WARP and add it to the pool for this run (run/tui)
 --                    end of flags; everything after is the prompt
 ```
+
+## Machine interface
+
+Codeman (and any other controller) can drive the pool without screen-scraping:
+
+```sh
+ocp pick --json                     # {"ok":true,"proxy":{"key":"host:port"},"pool":{...}}
+ocp pick --json --exclude host:port # skip the proxy that just failed
+ocp report --json --proxy host:port --status limited --note "free messages"
+ocp status --json                   # pool counters + per-key cooldowns
+```
+
+`pick`/`report`/`status` print one JSON object and exit 0 for a normal “no proxy”
+answer; inspect `ok`. They return proxy **keys** (`host:port`) only — URLs and
+credentials stay inside `ocp`, which reads the `0600` proxy file and injects the
+environment into OpenCode.
+
+A pinned TUI launch uses:
+
+```sh
+ocp tui --proxy host:port --session ses_<id> -- <extra opencode args>
+```
+
+The TUI does **not** forward `--model` (OpenCode 2.4.x rejects it on the TUI);
+pick the model in OpenCode's own config/UI. `--session` creates the session if it
+does not exist and resumes it otherwise, so a controller can respawn the same
+conversation on a new proxy.
 
 ## Configuration
 

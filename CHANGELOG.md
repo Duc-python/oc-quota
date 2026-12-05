@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0 — 2026-12-04
+
+### Added
+
+- **Machine interface for Codeman and other clients.** `ocp pick --json` returns
+  one ready proxy key (plus pool counters), `ocp report --json --proxy <key>
+  --status ok|limited|dead` records a verdict, and `ocp status --json` prints
+  the pool and per-entry cooldowns. All three exit 0 for a normal “no proxy”
+  answer; clients inspect `ok`. Output never contains a proxy URL or credential.
+- **Pinned TUI launches.** `ocp tui --proxy <key> --session <id> -- <args…>`
+  runs OpenCode on one proxy with a deterministic session id. The TUI does not
+  forward `--model` (OpenCode 2.4.x rejects it on the TUI); the model comes from
+  OpenCode's own config/UI.
+- **State locking.** Every read-modify-write of `state.json` takes
+  `<state>.lock` (O_EXCL, 5 s wait, 30 s stale takeover), so concurrent probes
+  and clients cannot lose cooldowns.
+- **Linux exec launcher.** On POSIX, `ocp tui` uses `process.execve` where
+  available so OpenCode replaces the wrapper and receives signals directly.
+
 ## 1.0.3 — 2026-12-03
 
 ### Fixed
