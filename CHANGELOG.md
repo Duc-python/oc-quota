@@ -19,6 +19,16 @@
 - **Linux exec launcher.** On POSIX, `ocp tui` uses `process.execve` where
   available so OpenCode replaces the wrapper and receives signals directly.
 
+### Fixed
+
+- **Client-minted TUI sessions are no longer mistaken for exhausted proxies.**
+  Passing `--session ses_<custom>` creates the session client-side, and
+  OpenCode's free tier rejects it with `provider.free-limit` before the first
+  reply on every proxy. Omit `--session` (OpenCode creates the session), or pass
+  an id created by `opencode --standalone api POST /api/session -d '{}'`.
+  Codeman does this automatically. `--model` is also no longer forwarded to the
+  TUI.
+
 ## 1.0.3 — 2026-12-03
 
 ### Fixed

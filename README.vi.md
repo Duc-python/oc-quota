@@ -1,8 +1,23 @@
 # oc-quota
 
-Chạy OpenCode free tier qua một pool proxy, mỗi IP một hạn mức riêng.
+Chạy OpenCode free tier qua một pool proxy — mỗi phiên một IP egress.
 
 [English](README.md) · **Tiếng Việt**
+
+> **Đã sửa cho Codeman + OCP 1.1.0: lỗi tưởng là proxy hết quota.**
+> Session có ID do bên gọi tự đặt (`--session ses_<tự đặt>`) được tạo phía
+> client. Free tier của OpenCode trả `provider.free-limit` trước câu trả lời đầu
+> tiên, trên mọi proxy — đổi IP không chữa được. Hãy để server OpenCode tạo ID:
+>
+> ```sh
+> ocp tui --proxy host:port                  # OpenCode tự tạo session
+> # hoặc khi controller cần biết ID trước:
+> SID=$(opencode --standalone api POST /api/session -d '{}' | jq -r .data.id)
+> ocp tui --proxy host:port --session "$SID"
+> ```
+>
+> Codeman làm việc này tự động (OCP 1.1+). Bản này cũng bỏ `--model` khỏi TUI
+> (OpenCode 2.4.x từ chối) và thêm giao diện JSON cho máy đọc.
 
 Một lệnh, mọi thư mục:
 
@@ -19,14 +34,21 @@ Kiểm tra nhanh: `npm test` (không cần cài dependency).
 OpenCode free tier khoá ở hai tầng:
 
 1. Máy chủ chỉ trả lời client OpenCode thật. Request thô từ Node, curl hay trình duyệt đều bị từ chối, dù cùng IP và cùng header.
-2. Hạn mức tính theo **IP egress** và reset mỗi ngày. Đổi IP là đổi xô.
+2. OCP coi hạn mức/rate limit free tier là theo proxy: `429` thật hoặc wall
+   `You've used today's free messages` thật sẽ cho proxy đó nghỉ, proxy kế tiếp
+   thử lại. Hạn mức reset mỗi ngày.
 
-Vì vậy proxy phải được gắn vào **chính process OpenCode**, không phải vào một lớp fetch bên ngoài. Công cụ này chạy `opencode --standalone` với `HTTPS_PROXY`, nên mỗi proxy là một IP thật, một xô thật.
+Vì vậy proxy phải được gắn vào **chính process OpenCode**, không phải vào một lớp fetch bên ngoài. Công cụ này chạy `opencode --standalone` với `HTTPS_PROXY`, nên mỗi proxy là một IP egress thật.
+
+> `provider.free-limit` không phải wall đó. Nó nghĩa là session ID do bên gọi
+> tạo, không phải server OpenCode. Xem ô đầu trang; đổi proxy không giúp gì.
 
 ## Yêu cầu
 
 - Node.js 18 trở lên
 - OpenCode đã cài (`opencode` có trong PATH, hoặc chỉ đường bằng `--opencode`)
+- OpenCode có subcommand `api` v2 (`POST /api/session`) khi controller tự tạo
+  session ID; `ocp tui` không có `--session` thì không cần
 - Một danh sách proxy
 
 ## Cài
@@ -68,6 +90,20 @@ ocp probe 10     # kiểm tra 10 proxy còn sống
 ocp list         # xem trạng thái
 ocp              # mở TUI
 ```
+
+### Dùng với Codeman
+
+Codeman có tích hợp OCP sẽ tạo session OpenCode phía server trước khi mở TUI,
+nên bạn không truyền `--session`.
+
+1. Cài OCP 1.1+ (`npm i -g oc-quota@latest`), rồi chạy
+   `ocp init --proxy-file …`, `ocp probe 10`, `ocp doctor`.
+2. Trong Codeman mở **App Settings → OpenCode via OCP**: bật OCP, đặt binary
+   `ocp`, để trống config dir nếu dùng `~/.config/ocp`, bật auto-rotate và giữ
+   resume prompt `continue`.
+3. Tạo session OpenCode. Khi gặp wall quota hoặc transport thật, Codeman report
+   proxy (`limited`/`dead`), chọn key kế, respawn đúng session ID đã tạo và gửi
+   `continue`.
 
 ## Định dạng proxy
 
@@ -182,6 +218,12 @@ ocp warp off      # ngắt, trả về mode tunnel
 
 **no proxy ready** — tất cả đang cooldown. `ocp list` xem còn bao nhiêu `limited`/`dead`. Chờ hết cooldown, thêm proxy mới, hoặc `ocp probe all` để kiểm tra lại các proxy đã hết hạn cooldown.
 
+**`provider.free-limit` trên mọi proxy** — đây là session ID, không phải proxy.
+`--session ses_<tự đặt>` bị từ chối trước câu trả lời đầu tiên. Chạy `ocp tui`
+không có `--session`, hoặc tạo ID bằng
+`opencode --standalone api POST /api/session -d '{}'` rồi truyền `ses_…` nhận
+được.
+
 **Mọi proxy đều 429** — IP đã cạn hạn mức ngày. Các proxy đó được giữ cooldown 6 tiếng (không bị sweep reset), nên thêm proxy khác hoặc chờ qua mốc 00:00.
 
 **Invalid credential / 401** — proxy hoặc credential hỏng; tool xếp `dead` và chỉ nghỉ 15 phút thay vì khoá 6 tiếng như hết quota.
@@ -194,7 +236,9 @@ ocp warp off      # ngắt, trả về mode tunnel
 
 ## Ghi chú
 
-- Hạn mức free tier reset mỗi ngày, tính theo IP.
+- Hạn mức free tier reset mỗi ngày. OCP coi `429`/wall free-message thật là theo
+  proxy và cho proxy đó nghỉ; `provider.free-limit` của session do bên gọi tạo
+  không phải tín hiệu hạn mức.
 - Không có cách nào đổi IP mỗi request. Mỗi proxy là một IP tại một thời điểm.
 - Proxy thấy được host đích và metadata TLS. Chỉ dùng cho free tier; đừng đặt key trả tiền sau lớp proxy này.
 - Mã nguồn không chứa proxy, key, hay đường dẫn máy cá nhân.

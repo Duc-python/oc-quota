@@ -1,6 +1,23 @@
 # oc-quota
 
-Run OpenCode free-tier sessions across a proxy pool — one quota bucket per IP.
+Run OpenCode free-tier sessions through a proxy pool — one egress IP per session.
+
+> **Fixed for Codeman + OCP 1.1.0: the wall that looked like an exhausted proxy.**
+> A session id supplied by the caller (`--session ses_<custom>`) is created
+> client-side. OpenCode's free tier rejects it with `provider.free-limit` before
+> the first reply, on every proxy — rotating IPs cannot fix it. Let OpenCode's
+> own server create the id instead:
+>
+> ```sh
+> ocp tui --proxy host:port                  # OpenCode creates the session
+> # or, for a controller that needs the id up front:
+> SID=$(opencode --standalone api POST /api/session -d '{}' | jq -r .data.id)
+> ocp tui --proxy host:port --session "$SID"
+> ```
+>
+> Codeman does this automatically (OCP 1.1+). The same release stops forwarding
+> `--model` to the TUI (OpenCode 2.4.x rejects it) and adds the JSON machine
+> interface.
 
 One command, any folder:
 
@@ -20,17 +37,24 @@ OpenCode free tier is locked at two layers:
 
 1. The server only answers the real OpenCode client. Raw requests from Node,
    curl or a browser are rejected, even with the same IP and headers.
-2. Quota is counted per **egress IP** and resets daily. A new IP means a new
-   bucket.
+2. OCP treats free-tier quota and rate limits as proxy-scoped: a real `429` or
+   a genuine `You've used today's free messages` wall cools that proxy, and the
+   next proxy gets another try. The allowance resets daily.
 
 That is why the proxy has to be attached to **the OpenCode process itself**,
 not to an outer fetch layer. This tool runs `opencode --standalone` with
-`HTTPS_PROXY`, so every proxy is a real IP and a real bucket.
+`HTTPS_PROXY`, so every proxy is a real egress IP.
+
+> `provider.free-limit` is not that wall. It means the session id came from the
+> caller, not from OpenCode's server. See the box at the top; switching proxies
+> will not help.
 
 ## Requirements
 
 - Node.js 18 or newer
 - OpenCode installed (`opencode` on `PATH`, or point to it with `--opencode`)
+- OpenCode with the v2 `api` subcommand (`POST /api/session`) when a controller
+  creates the session id; `ocp tui` without `--session` does not need it
 - A proxy list
 
 ## Install
@@ -72,6 +96,20 @@ ocp probe 10     # check that 10 proxies are alive
 ocp list         # inspect state
 ocp              # open the TUI
 ```
+
+### From Codeman
+
+Codeman with the OCP integration creates the OpenCode session on the server
+before it starts the TUI, so you do not pass `--session` yourself.
+
+1. Install OCP 1.1+ (`npm i -g oc-quota@latest`), then run
+   `ocp init --proxy-file …`, `ocp probe 10`, `ocp doctor`.
+2. In Codeman open **App Settings → OpenCode via OCP**: enable OCP, set the
+   binary to `ocp`, leave the config dir empty for `~/.config/ocp`, turn on
+   auto-rotate and keep the resume prompt `continue`.
+3. Create an OpenCode session. On a real quota or transport wall Codeman reports
+   the proxy (`limited`/`dead`), picks the next key, respawns the same
+   server-created session id and sends `continue`.
 
 ## Proxy format
 
@@ -137,13 +175,17 @@ environment into OpenCode.
 A pinned TUI launch uses:
 
 ```sh
-ocp tui --proxy host:port --session ses_<id> -- <extra opencode args>
+ocp tui --proxy host:port -- <extra opencode args>
+# resume an id that OpenCode's own server created:
+ocp tui --proxy host:port --session ses_<server-id> -- <extra opencode args>
 ```
 
 The TUI does **not** forward `--model` (OpenCode 2.4.x rejects it on the TUI);
-pick the model in OpenCode's own config/UI. `--session` creates the session if it
-does not exist and resumes it otherwise, so a controller can respawn the same
-conversation on a new proxy.
+pick the model in OpenCode's own config/UI. `--session` must name a session that
+OpenCode's server created (for example `opencode --standalone api POST
+/api/session -d '{}'`). A fabricated `ses_<custom>` is rejected by the free tier
+before the first reply, on every proxy; omit `--session` and OpenCode creates
+one.
 
 ## Configuration
 
@@ -236,6 +278,12 @@ changes routes system-wide and drops open connections.
 are `limited`/`dead`. Wait out the cooldown, add new proxies, or run
 `ocp probe all` to re-check proxies whose cooldown has expired.
 
+**`provider.free-limit` on every proxy** — this is the session id, not the
+proxy. A client-minted `--session ses_<name>` is rejected before the first
+reply. Run `ocp tui` without `--session`, or create the id with
+`opencode --standalone api POST /api/session -d '{}'` and pass the returned
+`ses_…`.
+
 **Every proxy returns 429** — the IPs are out of daily quota. Those proxies keep
 their 6-hour cooldown (a sweep will not reset them), so add more proxies or wait
 for the 00:00 reset.
@@ -258,7 +306,9 @@ retries.
 
 ## Notes
 
-- Free-tier quota resets daily and is counted per IP.
+- Free-tier quota resets daily. OCP treats a real `429`/free-message wall as
+  proxy-scoped and cools that proxy; a `provider.free-limit` for a client-minted
+  session is not a quota signal.
 - There is no way to change IP per request. Each proxy is one IP at a time.
 - A proxy can see the destination host and TLS metadata. Use this for free tier
   only; never put paid keys behind this proxy layer.
